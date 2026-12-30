@@ -50,8 +50,21 @@ zipmt-rust/target/release/zipmt-rust \
   -a gz -l 6 -j 4 -o database.sql.gz database.sql
 ```
 
-The input file is preserved by default. Add `--delete` only when the source
-should be removed after a successful compression.
+Pass several files to compress each one separately. This writes
+`log_1.log.gz`, `log_2.log.gz`, and so on:
+
+```bash
+zipmt-rust/target/release/zipmt-rust -a gz log_*.log
+```
+
+Files are processed one after another, each using all workers. If one fails,
+the error is reported, the remaining files are still processed, and the exit
+status is nonzero. With `--stdout` the outputs are concatenated, and
+processing stops at the first failure. `--output`, the TUI, and `-` accept a
+single input only.
+
+Input files are preserved by default. Add `--delete` only when each source
+should be removed after its successful compression.
 
 ### Stream compression
 
@@ -83,14 +96,14 @@ zipmt-rust/target/release/zipmt-rust --test -a xz database.sql.xz
 ## 2. Rust command reference
 
 ```text
-zipmt-rust [OPTIONS] [INPUT_FILE]
+zipmt-rust [OPTIONS] [INPUT_FILE]...
 ```
 
 Use `-` or omit `INPUT_FILE` to read standard input.
 
 | Option | Description |
 |---|---|
-| `-o, --output <FILE>` | Output path; defaults to the input name plus the selected format extension |
+| `-o, --output <FILE>` | Output path for a single input; defaults to the input name plus the selected format extension |
 | `-a, --algo <xz\|bz2\|gz>` | Compression algorithm; default: `xz` |
 | `-j, --threads <N>` | Worker count; default: available CPU parallelism |
 | `-l, --level <1-9>` | Compression level; default: `9` |

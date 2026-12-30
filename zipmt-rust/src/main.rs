@@ -19,11 +19,11 @@ use zipmt_rust::{
     about = "Parallel Multi-Format Compression Tool in Rust"
 )]
 struct Args {
-    /// Input file path. If omitted or "-", reads from stdin.
-    #[arg(index = 1)]
-    input_file: Option<String>,
+    /// Input file paths, each compressed separately. If omitted or "-", reads from stdin.
+    #[arg(index = 1, value_name = "INPUT_FILE")]
+    input_files: Vec<String>,
 
-    /// Output file path. Defaults to <input_file>.<ext> or stdout.
+    /// Output file path (single input only). Defaults to <input_file>.<ext> or stdout.
     #[arg(short, long)]
     output: Option<String>,
 
@@ -35,11 +35,11 @@ struct Args {
     #[arg(short = 'j', long)]
     threads: Option<usize>,
 
-    /// Run integrity verification test on the input file.
+    /// Run integrity verification test on the input files.
     #[arg(short, long)]
     test: bool,
 
-    /// Delete the source input file upon successful compression.
+    /// Delete each source input file upon its successful compression.
     #[arg(short, long)]
     delete: bool,
 
@@ -55,7 +55,7 @@ struct Args {
     #[arg(short = 'l', long, default_value_t = DEFAULT_COMPRESSION_LEVEL)]
     level: u32,
 
-    /// Run in interactive TUI mode.
+    /// Run in interactive TUI mode (single input only).
     #[arg(short = 'T', long)]
     tui: bool,
 
@@ -94,18 +94,33 @@ fn main() {
         }
     };
 
+    if let Err(message) = validate_inputs(&args, tui_enabled(&args)) {
+        eprintln!("Error: {message}");
+        std::process::exit(1);
+    }
+
     if let Err(error) = install_signal_handler() {
         eprintln!("Warning: Failed to set signal handler: {error}");
     }
 
-    match run_app(args, compressor) {
-        Ok(_) => std::process::exit(0),
-        Err(error) => {
-            eprintln!("Error: {error}");
-            cleanup_registered_output();
-            std::process::exit(exit_code_for_error(&error));
-        }
+    std::process::exit(run_app(&args, &compressor));
+}
+
+/// Rejects options that only make sense for a single input.
+fn validate_inputs(args: &Args, run_tui: bool) -> Result<(), &'static str> {
+    if args.input_files.len() < 2 {
+        return Ok(());
     }
+    if args.input_files.iter().any(|input| input == "-") {
+        return Err("Standard input (\"-\") cannot be combined with other input files");
+    }
+    if args.output.is_some() {
+        return Err("--output accepts a single input file; omit it to write one output per input");
+    }
+    if run_tui && !args.test {
+        return Err("The TUI accepts a single input file; use --no-tui for multiple files");
+    }
+    Ok(())
 }
 
 fn resolve_compressor(
@@ -138,8 +153,8 @@ fn install_signal_handler() -> Result<(), ctrlc::Error> {
 }
 
 fn cleanup_registered_output() {
-    let guard = get_output_path_mutex().lock().unwrap();
-    if let Some(ref path) = *guard
+    let mut guard = get_output_path_mutex().lock().unwrap();
+    if let Some(path) = guard.take()
         && path.exists()
     {
         let _ = std::fs::remove_file(path);
@@ -192,8 +207,8 @@ impl Drop for OutputGuard {
     }
 }
 
-fn verify_input(args: &Args, compressor: &dyn Compressor) -> Result<(), ZipError> {
-    let Some(input) = args.input_file.as_deref().filter(|input| *input != "-") else {
+fn verify_input(input: Option<&str>, compressor: &dyn Compressor) -> Result<(), ZipError> {
+    let Some(input) = input else {
         return Err(ZipError::Verification(
             "Cannot verify stream from standard input".into(),
         ));
@@ -225,12 +240,31 @@ fn default_output_path(input: &str, algorithm: &str) -> PathBuf {
     path
 }
 
-fn resolve_run_plan(args: &Args) -> RunPlan {
-    let input_path = args
-        .input_file
-        .as_deref()
-        .filter(|input| *input != "-")
-        .map(PathBuf::from);
+/// Checks a file input before its output path is registered for cleanup, so a
+/// missing or unreadable input never removes an existing archive.
+fn check_input(input: &Path) -> Result<(), ZipError> {
+    let metadata = std::fs::metadata(input)?;
+    if metadata.is_dir() {
+        return Err(ZipError::Io(std::io::ErrorKind::IsADirectory.into()));
+    }
+    // Opening a FIFO would consume its writer, so only probe regular files.
+    if metadata.is_file() {
+        std::fs::File::open(input)?;
+    }
+    Ok(())
+}
+
+fn tui_enabled(args: &Args) -> bool {
+    should_run_tui(
+        args.tui,
+        args.no_tui,
+        std::env::var("ZIPMT_FORCE_TUI").is_ok(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+fn resolve_run_plan(args: &Args, input: Option<&str>) -> RunPlan {
+    let input_path = input.map(PathBuf::from);
     let input_source = input_path
         .clone()
         .map_or(InputSource::Stdin, InputSource::File);
@@ -238,23 +272,17 @@ fn resolve_run_plan(args: &Args) -> RunPlan {
         OutputDestination::Stdout
     } else if let Some(output) = &args.output {
         OutputDestination::File(PathBuf::from(output))
-    } else if let Some(input) = args.input_file.as_deref().filter(|input| *input != "-") {
+    } else if let Some(input) = input {
         OutputDestination::File(default_output_path(input, &args.algo))
     } else {
         OutputDestination::Stdout
     };
-    let run_tui = should_run_tui(
-        args.tui,
-        args.no_tui,
-        std::env::var("ZIPMT_FORCE_TUI").is_ok(),
-        std::io::stderr().is_terminal(),
-    );
     RunPlan {
         input_source,
         output_destination,
         input_path,
         threads: args.threads.unwrap_or(0),
-        run_tui,
+        run_tui: tui_enabled(args),
     }
 }
 
@@ -320,18 +348,60 @@ fn run_pipeline(
     })
 }
 
-fn run_app(args: Args, compressor: Arc<dyn Compressor + Send + Sync>) -> Result<(), ZipError> {
+/// Processes every input in order and returns the process exit code.
+///
+/// A failed input does not stop the remaining ones, except with `--stdout`,
+/// where continuing would append to an incomplete stream.
+fn run_app(args: &Args, compressor: &Arc<dyn Compressor + Send + Sync>) -> i32 {
     VERBOSE.store(args.verbose, Ordering::Relaxed);
     log_verbose!("Starting zipmt-rust utility...");
     log_verbose!("Selected compression algorithm: {}", args.algo);
 
-    if args.test {
-        return verify_input(&args, compressor.as_ref());
+    if args.input_files.len() < 2 {
+        let input = args.input_files.first().map(String::as_str);
+        return match process_input(args, input.filter(|input| *input != "-"), compressor) {
+            Ok(()) => 0,
+            Err(error) => report_failure(&error, None),
+        };
     }
 
-    let plan = resolve_run_plan(&args);
+    let mut exit_code = 0;
+    for input in &args.input_files {
+        log_verbose!("Processing {}", input);
+        if let Err(error) = process_input(args, Some(input), compressor) {
+            exit_code = exit_code.max(report_failure(&error, Some(input)));
+            if args.stdout && !args.test {
+                break;
+            }
+        }
+    }
+    exit_code
+}
+
+fn report_failure(error: &ZipError, input: Option<&str>) -> i32 {
+    match input {
+        Some(input) => eprintln!("Error: {input}: {error}"),
+        None => eprintln!("Error: {error}"),
+    }
+    cleanup_registered_output();
+    exit_code_for_error(error)
+}
+
+fn process_input(
+    args: &Args,
+    input: Option<&str>,
+    compressor: &Arc<dyn Compressor + Send + Sync>,
+) -> Result<(), ZipError> {
+    if args.test {
+        return verify_input(input, compressor.as_ref());
+    }
+
+    let plan = resolve_run_plan(args, input);
+    if let Some(input_path) = &plan.input_path {
+        check_input(input_path)?;
+    }
     let mut output_guard = OutputGuard::new(&plan.output_destination);
-    run_pipeline(&plan, args.level, compressor)?;
+    run_pipeline(&plan, args.level, Arc::clone(compressor))?;
     output_guard.disarm();
     if args.delete
         && let Some(input_path) = plan.input_path
@@ -343,7 +413,7 @@ fn run_app(args: Args, compressor: Arc<dyn Compressor + Send + Sync>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, exit_code_for_error, resolve_compressor, should_run_tui};
+    use super::{Args, exit_code_for_error, resolve_compressor, should_run_tui, validate_inputs};
     use clap::{CommandFactory, Parser};
 
     #[test]
@@ -374,6 +444,24 @@ mod tests {
 
         let help = Args::command().render_long_help().to_string();
         assert!(help.contains("defaults to 9"));
+    }
+
+    #[test]
+    fn single_input_options_are_rejected_for_multiple_files() {
+        let valid = |arguments: &[&str], run_tui| {
+            let args = Args::parse_from([&["zipmt-rust"][..], arguments].concat());
+            validate_inputs(&args, run_tui).is_ok()
+        };
+
+        assert!(valid(&["a", "b"], false));
+        assert!(valid(&["-c", "a", "b"], false));
+        assert!(!valid(&["a", "-"], false));
+        assert!(!valid(&["-o", "out.xz", "a", "b"], false));
+        assert!(!valid(&["a", "b"], true));
+
+        assert!(valid(&[], true));
+        assert!(valid(&["-"], true));
+        assert!(valid(&["-o", "out.xz", "a"], true));
     }
 
     #[test]
