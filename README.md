@@ -60,6 +60,13 @@ zipmt-rust/target/release/zipmt-rust archive.tar
 zipmt-rust/target/release/zipmt-rust -a gz -l 6 -j 4 archive.tar
 ```
 
+### Compress several files
+
+```bash
+# Creates log_1.log.gz, log_2.log.gz, ...
+zipmt-rust/target/release/zipmt-rust -a gz log_*.log
+```
+
 ### Open the interactive dashboard
 
 ```bash

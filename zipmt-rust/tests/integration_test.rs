@@ -419,6 +419,101 @@ fn test_integration_delete_source() {
     );
 }
 
+fn gunzip(path: &std::path::Path) -> Vec<u8> {
+    let compressed = std::fs::read(path).unwrap();
+    let mut decompressed = Vec::new();
+    flate2::read::MultiGzDecoder::new(&compressed[..])
+        .read_to_end(&mut decompressed)
+        .unwrap();
+    decompressed
+}
+
+#[test]
+fn test_integration_multiple_files_are_compressed_separately() {
+    let dir = tempdir().unwrap();
+    let first = b"first log line\n".repeat(3000);
+    let second = b"second log line\n".repeat(2000);
+    std::fs::write(dir.path().join("log_1.log"), &first).unwrap();
+    std::fs::write(dir.path().join("log_2.log"), &second).unwrap();
+
+    let output = Command::new(get_bin_path())
+        .current_dir(dir.path())
+        .args(["-a", "gz", "-j", "2", "log_1.log", "log_2.log"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Multi-file command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(first, gunzip(&dir.path().join("log_1.log.gz")));
+    assert_eq!(second, gunzip(&dir.path().join("log_2.log.gz")));
+    assert!(dir.path().join("log_1.log").exists());
+    assert!(dir.path().join("log_2.log").exists());
+
+    let verify = Command::new(get_bin_path())
+        .current_dir(dir.path())
+        .args(["-t", "-a", "gz", "log_1.log.gz", "log_2.log.gz"])
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+
+    let joined = Command::new(get_bin_path())
+        .current_dir(dir.path())
+        .args(["-c", "-a", "gz", "-j", "2", "log_1.log", "log_2.log"])
+        .output()
+        .unwrap();
+    assert!(joined.status.success());
+    let joined_path = dir.path().join("joined.gz");
+    std::fs::write(&joined_path, &joined.stdout).unwrap();
+    assert_eq!([first, second].concat(), gunzip(&joined_path));
+}
+
+#[test]
+fn test_integration_multiple_files_continue_after_a_failure() {
+    let dir = tempdir().unwrap();
+    let data = b"kept log line\n".repeat(1000);
+    std::fs::write(dir.path().join("good.log"), &data).unwrap();
+    std::fs::create_dir(dir.path().join("folder")).unwrap();
+
+    let output = Command::new(get_bin_path())
+        .current_dir(dir.path())
+        .args(["-d", "-a", "gz", "missing.log", "folder", "good.log"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(Some(2), output.status.code());
+    assert!(stderr.contains("missing.log"), "stderr: {stderr}");
+    assert!(stderr.contains("folder"), "stderr: {stderr}");
+    assert_eq!(data, gunzip(&dir.path().join("good.log.gz")));
+    assert!(!dir.path().join("good.log").exists());
+    assert!(!dir.path().join("missing.log.gz").exists());
+}
+
+#[test]
+fn test_integration_missing_input_keeps_existing_archive() {
+    let dir = tempdir().unwrap();
+    let data = b"archived log line\n".repeat(1000);
+    std::fs::write(dir.path().join("a.log"), &data).unwrap();
+
+    // The second "a.log" is already gone because of --delete.
+    let output = Command::new(get_bin_path())
+        .current_dir(dir.path())
+        .args(["-d", "-a", "gz", "a.log", "a.log"])
+        .output()
+        .unwrap();
+    assert_eq!(Some(2), output.status.code());
+    assert_eq!(data, gunzip(&dir.path().join("a.log.gz")));
+
+    let single = Command::new(get_bin_path())
+        .current_dir(dir.path())
+        .args(["-a", "gz", "a.log"])
+        .output()
+        .unwrap();
+    assert_eq!(Some(2), single.status.code());
+    assert_eq!(data, gunzip(&dir.path().join("a.log.gz")));
+}
+
 #[test]
 fn test_integration_tui_mode() {
     let dir = tempdir().unwrap();
